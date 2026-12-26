@@ -236,29 +236,43 @@ const LV=["낮음","주의","경계"];
 const pad=n=>String(n).padStart(2,"0");
 const hm=t=>`${+t.slice(11,13)}시`;
 const md=t=>`${+t.slice(5,7)}월 ${+t.slice(8,10)}일`;
-const wk=t=>"일월화수목금토"[new Date(t.slice(0,10)+"T00:00:00+09:00").getDay()];
+const wk=t=>"일월화수목금토"[new Date(t.slice(0,10)+"T00:00:00Z").getUTCDay()];
 
 let W=null, nowIdx=0, map, fan, repPoint={...HOME}, repMarker, lines=[];
 function nowKey(){const d=new Date(Date.now()+9*3600e3);return d.toISOString().slice(0,13)+":00"}
 
+// Open-Meteo returns Seoul wall times without an offset.
+const seoulTime = t => Date.parse(t + "+09:00");
+function windowHours(first, last){
+  const now = seoulTime(W[nowIdx].t);
+  return W.filter(x => {
+    const offset = (seoulTime(x.t) - now) / 3600e3;
+    return offset >= first && offset <= last;
+  });
+}
+
 async function load(){
   const u="https://api.open-meteo.com/v1/forecast?latitude="+HOME.lat+"&longitude="+HOME.lon+"&hourly=wind_speed_10m,wind_direction_10m,boundary_layer_height&wind_speed_unit=ms&timezone=Asia%2FSeoul&past_days=2&forecast_days=3";
-  const r=await fetch(u); const j=await r.json(); const h=j.hourly;
-  W=h.time.map((t,i)=>({t,ws:h.wind_speed_10m[i],wd:h.wind_direction_10m[i],bl:h.boundary_layer_height[i]})).filter(x=>x.ws!=null);
+  const r=await fetch(u);
+  if (!r.ok) throw new Error("Forecast unavailable");
+  const h=(await r.json()).hourly;
+  W=h.time.map((t,i)=>({t,ws:h.wind_speed_10m[i],wd:h.wind_direction_10m[i],bl:h.boundary_layer_height[i]}))
+    .filter(x=>[x.ws,x.wd,x.bl].every(Number.isFinite));
   W.forEach(x=>{Object.assign(x,judge(x.wd,x.ws,x.bl));x.plv=judge(x.wd,x.ws,x.bl,HOME,true).lv});
-  const k=nowKey(); nowIdx=Math.max(0,W.findIndex(x=>x.t===k));
-  if(new URLSearchParams(location.search).has("sample")) seedSample();
+  const k=nowKey(); nowIdx=W.findIndex(x=>x.t===k);
+  if (nowIdx < 0) throw new Error("No forecast for the current hour");
+  if(new URLSearchParams(location.search).get("sample")==="1") seedSample();
   renderNow(); renderFc(); renderMap(); renderRep(); renderRank();
 }
 // 화면 설명용 예시 신고: 지난 36시간 실제 바람 중 후보 쪽 바람이 분 시각에 신고가 들어왔다고 가정
 function seedSample(){
   const ks=["탄내","쓰레기 썩는 냄새","탄내","화학약품 냄새","탄내","쓰레기 썩는 냄새","탄내"];
   const off=[[.005,.003],[-.002,-.003],[.011,0],[.002,.006],[.015,.002],[-.004,.001],[.008,-.004]];
-  const past=W.slice(Math.max(0,nowIdx-36),nowIdx+1);
+  const past=windowHours(-36,0);
   let pick=past.filter(x=>x.ws<3.5&&SRC.some(s=>!s.plan&&adiff(x.wd,brg(HOME,s))<=TOL)).slice(-5);
   if(pick.length<5) pick=pick.concat(past.filter(x=>!pick.includes(x)&&SRC.some(s=>!s.plan&&adiff(x.wd,brg(HOME,s))<=TOL)).slice(-(5-pick.length)));
   pick=pick.concat(past.filter(x=>!pick.includes(x)&&x.ws<3.5).slice(0,2));
-  setR(pick.map((x,i)=>({t:x.t,k:ks[i%ks.length],lat:HOME.lat+off[i%7][0],lon:HOME.lon+off[i%7][1],wd:x.wd,ws:x.ws,sample:true})));
+  sampleReports=pick.map((x,i)=>({t:x.t,k:ks[i%ks.length],lat:HOME.lat+off[i%7][0],lon:HOME.lon+off[i%7][1],wd:x.wd,ws:x.ws,sample:true}));
 }
 
 function renderNow(){
@@ -278,7 +292,7 @@ function renderNow(){
   if(x.hit.length) why.push(x.ws<CALM?`풍속 ${x.ws.toFixed(1)}m/s로 2m/s보다 약함`:`풍속 ${x.ws.toFixed(1)}m/s로 냄새가 흩어지는 편임`);
   if(x.hit.length&&x.ws<CALM) why.push(x.bl<BL1?`혼합층 ${Math.round(x.bl)}m로 300m보다 낮음`:`혼합층 ${Math.round(x.bl)}m로 위로 퍼질 여유가 있음`);
   document.getElementById("nowWhy").innerHTML=why.map(s=>`<li>${s}</li>`).join("");
-  const next=W.slice(nowIdx+1,nowIdx+25).find(y=>y.lv>0);
+  const next=windowHours(1,24).find(y=>y.lv>0);
   const tip=document.getElementById("nowTip");
   tip.className="tip"+(x.lv===2?" alert":x.lv===1?" warn":"");
   const ic='<svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="8" stroke="currentColor" stroke-width="1.6"/><path d="M9 5v5M9 12.6v.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
@@ -287,11 +301,11 @@ function renderNow(){
 }
 
 function renderFc(){
-  const fut=W.slice(nowIdx,nowIdx+48);
+  const fut=windowHours(0,47);
   const n1=fut.filter(x=>x.lv>0).length;
   document.getElementById("fcHead").textContent=n1?`냄새 올 수 있는 시간 ${n1}시간`:"냄새 올 수 있는 시간 없음";
   // strip by day
-  const days={}; W.forEach((x,i)=>{if(i>=nowIdx&&i<nowIdx+48||x.t.slice(0,10)===W[nowIdx].t.slice(0,10)){(days[x.t.slice(0,10)]??=[]).push([x,i])}});
+  const days={}; W.forEach((x,i)=>{if(i>=nowIdx&&i<nowIdx+fut.length||x.t.slice(0,10)===W[nowIdx].t.slice(0,10)){(days[x.t.slice(0,10)]??=[]).push([x,i])}});
   let html="";
   Object.entries(days).slice(0,3).forEach(([d,arr])=>{
     const cells=Array(24).fill(null); arr.forEach(([x,i])=>cells[+x.t.slice(11,13)]=[x,i]);
@@ -299,7 +313,17 @@ function renderFc(){
   });
   document.getElementById("strip").innerHTML=html;
   // grouped hour list
-  const g=[]; fut.forEach(x=>{if(!x.lv)return;const L=g[g.length-1];const key=x.hit.map(s=>s.id).join();if(L&&L.key===key&&L.lv===x.lv&&+new Date(x.t)-+new Date(L.end)===3600e3){L.end=x.t}else g.push({key,lv:x.lv,start:x.t,end:x.t,x})});
+  const g=[];
+  for (const x of fut){
+    if (!x.lv) continue;
+    const last=g[g.length-1], key=x.hit.map(s=>s.id).join();
+    if (last && last.key===key && last.lv===x.lv &&
+        last.end.slice(0,10)===x.t.slice(0,10) && seoulTime(x.t)-seoulTime(last.end)===3600e3){
+      last.end=x.t;
+    } else {
+      g.push({key,lv:x.lv,start:x.t,end:x.t,x});
+    }
+  }
   const np=fut.filter(x=>x.plv>0).length;
   document.getElementById("planNote").textContent=`생곡 소각장(계획)이 가동 중이라면 앞으로 48시간 중 ${np}시간이 그쪽 바람의 주의나 경계 시간임(미리보기, 위 예보에는 넣지 않음)`;
   document.getElementById("hours").innerHTML=g.length?g.slice(0,8).map(r=>`<li><div class="tm">${hm(r.start)}~${+r.end.slice(11,13)+1}시</div><div class="bd"><b>${md(r.start)}</b> ${r.x.hit.map(s=>s.name+(s.plan?"(계획)":"")).join(", ")} 쪽 바람</div><span class="badge l${r.lv}">${LV[r.lv]}</span></li>`).join(""):'<li class="empty">48시간 안에 주의나 경계 시간이 없음</li>';
@@ -322,12 +346,22 @@ function renderMap(){
 }
 
 const KEY="ecodelta-odor-test-reports";
-function getR(){try{return JSON.parse(localStorage.getItem(KEY)||"[]")}catch(e){return []}}
-function setR(a){try{localStorage.setItem(KEY,JSON.stringify(a))}catch(e){}}
+let sampleReports=null;
+function getR(){
+  if (sampleReports!==null) return sampleReports;
+  try {
+    const reports=JSON.parse(localStorage.getItem(KEY)||"[]");
+    return Array.isArray(reports) ? reports.filter(r=>r && !r.sample) : [];
+  } catch(e){return []}
+}
+function setR(a){
+  if (sampleReports!==null){sampleReports=a; return}
+  try{localStorage.setItem(KEY,JSON.stringify(a))}catch(e){}
+}
 function showPos(){const d=dist(HOME,repPoint);document.getElementById("repPos").textContent=d<0.3?"신고 위치: 에코델타 스마트시티(지도를 눌러 바꿀 수 있음)":`신고 위치: 에코델타 스마트시티에서 ${dirName(brg(HOME,repPoint))}쪽 ${d.toFixed(1)}km`}
 function renderRep(){
   const sel=document.getElementById("repTime");
-  const opts=W.slice(Math.max(0,nowIdx-36),nowIdx+1).reverse();
+  const opts=windowHours(-36,0).reverse();
   sel.innerHTML=opts.map((x,i)=>`<option value="${x.t}">${i===0?"지금 ("+hm(x.t)+")":md(x.t)+" "+hm(x.t)}</option>`).join("");
   document.querySelectorAll(".kind").forEach(b=>b.onclick=()=>{document.querySelectorAll(".kind").forEach(c=>c.classList.remove("sel"));b.classList.add("sel")});
   const btn=document.getElementById("repBtn"); btn.disabled=false;
