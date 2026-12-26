@@ -48,6 +48,7 @@ h2{margin:4px 0 0;font-size:22px;line-height:1.35;font-weight:700;letter-spacing
 .why li{position:relative;padding:3px 0 3px 16px;font-size:14px;color:var(--ink2)}
 .why li::before{content:"";position:absolute;left:3px;top:12px;width:5px;height:5px;border-radius:50%;background:var(--ink4)}
 .tip{display:flex;gap:10px;align-items:flex-start;margin-top:16px;padding:14px 16px;border-radius:14px;background:var(--blue-soft);color:#1B64DA;font-size:14px;font-weight:600}
+.tip[hidden]{display:none}
 .tip.warn{background:var(--mid-soft);color:#A15C00}
 .tip.alert{background:var(--bad-soft);color:#C4202E}
 .tip svg{flex:none;margin-top:1px}
@@ -243,6 +244,14 @@ function nowKey(){const d=new Date(Date.now()+9*3600e3);return d.toISOString().s
 
 // Open-Meteo returns Seoul wall times without an offset.
 const seoulTime = t => Date.parse(t + "+09:00");
+function validHour(t){
+  if (typeof t!=="string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:00$/.test(t)) return false;
+  const d=new Date(t+"Z");
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0,16)===t;
+}
+function validWind({wd,ws}){
+  return Number.isFinite(wd) && wd>=0 && wd<=360 && Number.isFinite(ws) && ws>=0;
+}
 function windowHours(first, last){
   const now = seoulTime(W[nowIdx].t);
   return W.filter(x => {
@@ -257,12 +266,16 @@ async function load(){
   if (!r.ok) throw new Error("Forecast unavailable");
   const h=(await r.json()).hourly;
   W=h.time.map((t,i)=>({t,ws:h.wind_speed_10m[i],wd:h.wind_direction_10m[i],bl:h.boundary_layer_height[i]}))
-    .filter(x=>[x.ws,x.wd,x.bl].every(Number.isFinite));
+    .filter(x=>validHour(x.t) && validWind(x) && Number.isFinite(x.bl) && x.bl>=0);
+  // A duplicate hour cannot fill a gap in the forecast.
+  W=[...new Map(W.map(x=>[x.t,x])).values()].sort((a,b)=>a.t.localeCompare(b.t));
   W.forEach(x=>{Object.assign(x,judge(x.wd,x.ws,x.bl));x.plv=judge(x.wd,x.ws,x.bl,HOME,true).lv});
   const k=nowKey(); nowIdx=W.findIndex(x=>x.t===k);
   if (nowIdx < 0) throw new Error("No forecast for the current hour");
   if(new URLSearchParams(location.search).get("sample")==="1") seedSample();
-  renderNow(); renderFc(); renderMap(); renderRep(); renderRank();
+  renderNow(); renderFc(); renderSources();
+  withMap(renderMap);
+  renderRep(); renderRank();
 }
 // 화면 설명용 예시 신고: 지난 36시간 실제 바람 중 후보 쪽 바람이 분 시각에 신고가 들어왔다고 가정
 function seedSample(){
@@ -292,17 +305,24 @@ function renderNow(){
   if(x.hit.length) why.push(x.ws<CALM?`풍속 ${x.ws.toFixed(1)}m/s로 2m/s보다 약함`:`풍속 ${x.ws.toFixed(1)}m/s로 냄새가 흩어지는 편임`);
   if(x.hit.length&&x.ws<CALM) why.push(x.bl<BL1?`혼합층 ${Math.round(x.bl)}m로 300m보다 낮음`:`혼합층 ${Math.round(x.bl)}m로 위로 퍼질 여유가 있음`);
   document.getElementById("nowWhy").innerHTML=why.map(s=>`<li>${s}</li>`).join("");
-  const next=windowHours(1,24).find(y=>y.lv>0);
+  const upcoming=windowHours(1,24);
+  const next=upcoming.find(y=>y.lv>0);
   const tip=document.getElementById("nowTip");
+  tip.hidden=!x.lv && upcoming.length<24;
+  if(tip.hidden) return;
   tip.className="tip"+(x.lv===2?" alert":x.lv===1?" warn":"");
   const ic='<svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="8" stroke="currentColor" stroke-width="1.6"/><path d="M9 5v5M9 12.6v.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
   tip.innerHTML=ic+"<span>"+(x.lv? "창문은 닫아 두고, 환기는 바람이 바뀐 뒤에 하는 편이 좋음"
      : next? `다음 '${LV[next.lv]}' 시간은 ${md(next.t)} ${hm(next.t)}부터임. 환기는 그 전에 하는 편이 좋음` : "앞으로 24시간 동안 주의나 경계 시간이 없음")+"</span>";
 }
 
+const defaultFcHeading=document.getElementById("fcHead").textContent;
 function renderFc(){
   const fut=windowHours(0,47);
+  const complete=fut.length===48;
   const n1=fut.filter(x=>x.lv>0).length;
+  if(!complete) document.getElementById("fcHead").textContent=defaultFcHeading;
+  else
   document.getElementById("fcHead").textContent=n1?`냄새 올 수 있는 시간 ${n1}시간`:"냄새 올 수 있는 시간 없음";
   // strip by day
   const days={}; W.forEach((x,i)=>{if(i>=nowIdx&&i<nowIdx+fut.length||x.t.slice(0,10)===W[nowIdx].t.slice(0,10)){(days[x.t.slice(0,10)]??=[]).push([x,i])}});
@@ -325,12 +345,25 @@ function renderFc(){
     }
   }
   const np=fut.filter(x=>x.plv>0).length;
+  if(!complete) document.getElementById("planNote").textContent="";
+  else
   document.getElementById("planNote").textContent=`생곡 소각장(계획)이 가동 중이라면 앞으로 48시간 중 ${np}시간이 그쪽 바람의 주의나 경계 시간임(미리보기, 위 예보에는 넣지 않음)`;
+  if(!complete && !g.length) document.getElementById("hours").innerHTML="";
+  else
   document.getElementById("hours").innerHTML=g.length?g.slice(0,8).map(r=>`<li><div class="tm">${hm(r.start)}~${+r.end.slice(11,13)+1}시</div><div class="bd"><b>${md(r.start)}</b> ${r.x.hit.map(s=>s.name+(s.plan?"(계획)":"")).join(", ")} 쪽 바람</div><span class="badge l${r.lv}">${LV[r.lv]}</span></li>`).join(""):'<li class="empty">48시간 안에 주의나 경계 시간이 없음</li>';
 }
 
 function pinIcon(label,cls,anchor){return L.divIcon({className:"",html:`<div class="pin ${cls||""}">${label}</div>`,iconSize:null,iconAnchor:anchor||[-8,10]})}
 function fanPoly(p,wd,km){const pts=[[p.lat,p.lon]];for(let a=-TOL;a<=TOL;a+=5){const q=dest(p,(wd+a+360)%360,km);pts.push([q.lat,q.lon])}return pts}
+function withMap(render){
+  if(typeof L!=="undefined"){
+    try { render(); return }
+    catch(error){console.warn("Map unavailable",error)}
+  }
+  document.getElementById("map").hidden=true;
+  map=null;
+  lines=[];
+}
 function renderMap(){
   map=L.map("map",{scrollWheelZoom:false,attributionControl:true});
   map.fitBounds([[35.085,128.872],[35.158,128.925]],{padding:[18,18]});
@@ -342,16 +375,24 @@ function renderMap(){
   L.marker([HOME.lat,HOME.lon],{icon:pinIcon("에코델타 스마트시티","home")}).addTo(map);
   repMarker=L.circleMarker([repPoint.lat,repPoint.lon],{radius:9,color:"#191F28",weight:2,fillOpacity:0}).addTo(map);
   map.on("click",e=>{repPoint={lat:e.latlng.lat,lon:e.latlng.lng};repMarker.setLatLng(e.latlng);showPos()});
+}
+function renderSources(){
   document.querySelector("#srcTable tbody").innerHTML=SRC.map(s=>`<tr><td><b>${s.name}</b></td><td>${dirName(s.b)}쪽 ${s.km.toFixed(1)}km</td><td>${s.why}</td></tr>`).join("");
 }
 
 const KEY="ecodelta-odor-test-reports";
 let sampleReports=null;
+function validReport(r){
+  return r && !r.sample && validHour(r.t) && validWind(r)
+    && Number.isFinite(r.lat) && Math.abs(r.lat)<=90
+    && Number.isFinite(r.lon) && Math.abs(r.lon)<=180
+    && typeof r.k==="string" && r.k.trim() && !/[<>]/.test(r.k);
+}
 function getR(){
   if (sampleReports!==null) return sampleReports;
   try {
     const reports=JSON.parse(localStorage.getItem(KEY)||"[]");
-    return Array.isArray(reports) ? reports.filter(r=>r && !r.sample) : [];
+    return Array.isArray(reports) ? reports.filter(validReport) : [];
   } catch(e){return []}
 }
 function setR(a){
@@ -371,13 +412,15 @@ function renderRep(){
   showPos(); drawLines();
 }
 function drawLines(){
-  lines.forEach(l=>map.removeLayer(l)); lines=[];
   const a=getR();
-  a.forEach(r=>{const q=dest(r,r.wd,6);lines.push(L.polyline([[r.lat,r.lon],[q.lat,q.lon]],{color:"#F04452",weight:3,opacity:.75,dashArray:"6 5"}).addTo(map));lines.push(L.circleMarker([r.lat,r.lon],{radius:4,color:"#F04452",fillColor:"#F04452",fillOpacity:1}).addTo(map))});
+  if(map) withMap(()=>{
+    lines.forEach(l=>map.removeLayer(l)); lines=[];
+    a.forEach(r=>{const q=dest(r,r.wd,6);lines.push(L.polyline([[r.lat,r.lon],[q.lat,q.lon]],{color:"#F04452",weight:3,opacity:.75,dashArray:"6 5"}).addTo(map));lines.push(L.circleMarker([r.lat,r.lon],{radius:4,color:"#F04452",fillColor:"#F04452",fillOpacity:1}).addTo(map))});
+  });
   document.getElementById("repLog").innerHTML=a.slice().reverse().slice(0,6).map(r=>`<li>${md(r.t)} ${hm(r.t)}, ${r.k}, 바람 ${dirName(r.wd)} ${r.ws.toFixed(1)}m/s</li>`).join("");
 }
 function renderRank(){
-  const a=getR(); const sc={}; SRC.forEach(s=>sc[s.id]={s,n:0,k:{}});
+  const a=getR(); const sc={}; SRC.forEach(s=>sc[s.id]={s,n:0,k:Object.create(null)});
   const ACT=SRC.filter(s=>!s.plan);
   a.forEach(r=>ACT.forEach(s=>{if(adiff(r.wd,brg(r,s))<=TOL&&dist(r,s)<=8){sc[s.id].n++;sc[s.id].k[r.k]=(sc[s.id].k[r.k]||0)+1}}));
   const list=Object.values(sc).filter(v=>v.n).sort((p,q)=>q.n-p.n);
